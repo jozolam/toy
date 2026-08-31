@@ -1,0 +1,49 @@
+[package]
+name = "simple_toy_payment_engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A CSV-driven toy payment engine with deterministic account processing"
+
+[dependencies]
+csv = "1"
+
+[[bench]]
+name = "e2e"
+harness = false
+
+[[bench]]
+name = "transaction_index"
+harness = false
+
+[[bench]]
+name = "parsing"
+harness = false
+
+[[bench]]
+name = "output"
+harness = false
+
+# The documented workflow uses `cargo run`, which selects the dev profile.
+# Optimizing it keeps that command practical on realistic inputs while retaining
+# debug assertions, overflow checks, and debug information.
+[profile.dev]
+opt-level = 2
+
+# Release builds are slower to compile, but repeated e2e measurements show that
+# whole-program optimization materially improves both processing paths.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
