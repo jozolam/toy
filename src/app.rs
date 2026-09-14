@@ -1,7 +1,8 @@
 use crate::{
-    EngineError, InputError, PaymentEngine, Transaction, TransactionStream, read_transactions,
-    write_accounts,
+    EngineError, FinancialIdStatus, InputError, PaymentEngine, Transaction, TransactionStream,
+    read_transactions, write_accounts,
 };
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -22,6 +23,7 @@ const LIFECYCLE_FAILURE_SEQUENCE: usize = usize::MAX;
 struct WorkItem {
     sequence: usize,
     transaction: Transaction,
+    financial_id_status: FinancialIdStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -273,7 +275,9 @@ fn run_worker(
     for items in receiver {
         for item in items {
             if failure.is_none() {
-                if let Err(error) = engine.process(item.transaction) {
+                if let Err(error) =
+                    engine.process_globally_validated(item.transaction, item.financial_id_status)
+                {
                     let worker_failure = WorkerFailure {
                         sequence: item.sequence,
                         error,
@@ -298,6 +302,7 @@ fn dispatch_transactions<R: Read>(
         .map(|_| Vec::with_capacity(WORK_BATCH_SIZE))
         .collect();
     let mut failure = None;
+    let mut financial_transaction_ids = HashSet::new();
     // Also marks the point at which a later dispatch failure was observed.
     let mut next_sequence = 0;
 
@@ -318,11 +323,14 @@ fn dispatch_transactions<R: Read>(
                 break;
             }
         };
+        let financial_id_status =
+            FinancialIdStatus::classify(&transaction, &mut financial_transaction_ids);
         let worker_index = worker_index(transaction.client(), worker_count);
         let batch = &mut batches[worker_index];
         batch.push(WorkItem {
             sequence,
             transaction,
+            financial_id_status,
         });
 
         if batch.len() == WORK_BATCH_SIZE {

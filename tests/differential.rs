@@ -1,5 +1,5 @@
 use simple_toy_payment_engine::{process_csv_sequential, process_csv_with_workers};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -49,6 +49,39 @@ fn transaction_stream(seed: u64) -> String {
         let value = generator.next_value();
         let client = u16::try_from(value % u64::from(CLIENT_COUNT)).unwrap_or(0);
         let slot = usize::from(client);
+        let whole = value % 1_000;
+        let fraction = value % 10_000;
+        let reference = latest_financial_tx[slot];
+
+        let row = match value % 100 {
+            0..=49 => {
+                latest_financial_tx[slot] = tx;
+                format!("deposit,{client},{tx},{whole}.{fraction:04}")
+            }
+            50..=69 => {
+                latest_financial_tx[slot] = tx;
+                format!("withdrawal,{client},{tx},{whole}.{fraction:04}")
+            }
+            70..=84 => format!("dispute,{client},{reference},"),
+            85..=94 => format!("resolve,{client},{reference},"),
+            _ => format!("chargeback,{client},{reference},"),
+        };
+        let _ = writeln!(input, "{row}");
+    }
+
+    input
+}
+
+fn duplicate_transaction_stream(seed: u64, id_space: u32) -> String {
+    let mut generator = Generator::new(seed);
+    let mut input = String::from("type,client,tx,amount\n");
+    let mut latest_financial_tx = vec![1_u32; usize::from(CLIENT_COUNT)];
+
+    for _ in 0..ROWS_PER_STREAM {
+        let value = generator.next_value();
+        let client = u16::try_from(value % u64::from(CLIENT_COUNT)).unwrap_or(0);
+        let slot = usize::from(client);
+        let tx = u32::try_from(value % u64::from(id_space)).unwrap_or(0) + 1;
         let whole = value % 1_000;
         let fraction = value % 10_000;
         let reference = latest_financial_tx[slot];
@@ -214,12 +247,16 @@ fn model_chargeback(
 fn reference_accounts(input: &str) -> BTreeMap<u16, ModelAccount> {
     let mut accounts = BTreeMap::<u16, ModelAccount>::new();
     let mut deposits = HashMap::<(u16, u32), ModelDeposit>::new();
+    let mut financial_transaction_ids = HashSet::new();
 
     for row in input.lines().skip(1) {
         let fields: Vec<&str> = row.split(',').collect();
         let kind = fields[0];
         let client = parse(fields[1]);
         let tx = parse(fields[2]);
+        if matches!(kind, "deposit" | "withdrawal") && !financial_transaction_ids.insert(tx) {
+            continue;
+        }
 
         match kind {
             "deposit" => model_deposit(&mut accounts, &mut deposits, client, tx, scaled(fields[3])),
@@ -298,5 +335,47 @@ fn sequential_processing_matches_an_independent_reference_model() {
             reference_accounts(&input),
             "seed {seed} differed from the reference model"
         );
+    }
+}
+
+#[test]
+fn global_duplicate_financial_ids_match_all_processing_paths() {
+    let input = "\
+type,client,tx,amount
+deposit,1,1,5.0
+deposit,2,2,2.0
+deposit,2,1,10.0
+withdrawal,3,2,1.0
+";
+    let expected = reference_accounts(input);
+    let sequential = sequential_accounts(input);
+
+    assert_eq!(parsed_accounts(&sequential), expected);
+    for worker_count in WORKER_COUNTS {
+        assert_eq!(parallel_accounts(input, worker_count), sequential);
+    }
+}
+
+#[test]
+fn duplicate_collision_streams_match_reference_and_parallel_processing() {
+    for (collision_rate, id_space) in [("dense", 97), ("mixed", ROWS_PER_STREAM / 2)] {
+        for seed in SEEDS {
+            let input = duplicate_transaction_stream(seed, id_space);
+            let expected = reference_accounts(&input);
+            let sequential = sequential_accounts(&input);
+
+            assert_eq!(
+                parsed_accounts(&sequential),
+                expected,
+                "{collision_rate} seed {seed} differed from the duplicate-aware reference model"
+            );
+            for worker_count in WORKER_COUNTS {
+                assert_eq!(
+                    parallel_accounts(&input, worker_count),
+                    sequential,
+                    "{collision_rate} seed {seed} disagreed at {worker_count} workers"
+                );
+            }
+        }
     }
 }

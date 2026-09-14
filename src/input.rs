@@ -20,7 +20,9 @@ pub enum TransactionType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransactionRejection {
+    DuplicateTransactionId,
     NoDisputableOriginal,
     AlreadyDisputed,
     NotUnderDispute,
@@ -71,11 +73,15 @@ impl Transaction {
         }
     }
 
-    pub(crate) fn financial_amount(&self) -> Amount {
-        debug_assert!(matches!(
+    pub(crate) fn is_financial(&self) -> bool {
+        matches!(
             self.kind,
             TransactionType::Deposit | TransactionType::Withdrawal
-        ));
+        )
+    }
+
+    pub(crate) fn financial_amount(&self) -> Amount {
+        debug_assert!(self.is_financial());
         self.amount
     }
 

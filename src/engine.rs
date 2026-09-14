@@ -1,5 +1,5 @@
 use crate::{Amount, Transaction, TransactionRejection, TransactionStatus, TransactionType};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
@@ -58,6 +58,28 @@ pub struct EngineError {
 pub enum EngineErrorKind {
     BalanceOutOfRange,
     TransactionAlreadyProcessed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinancialIdStatus {
+    Unique,
+    Duplicate,
+}
+
+impl FinancialIdStatus {
+    pub(crate) fn classify(
+        transaction: &Transaction,
+        financial_transaction_ids: &mut HashSet<u32>,
+    ) -> Self {
+        if transaction.status() == TransactionStatus::Pending
+            && transaction.is_financial()
+            && !financial_transaction_ids.insert(transaction.tx())
+        {
+            Self::Duplicate
+        } else {
+            Self::Unique
+        }
+    }
 }
 
 impl EngineError {
@@ -134,9 +156,8 @@ impl ClientState {
         debug_assert!(!matches!(transaction.status(), TransactionStatus::Pending));
         let history_index = self.transactions.len();
         if transaction.is_disputable_original() {
-            self.originals
-                .entry(transaction.tx())
-                .or_insert(history_index);
+            let previous = self.originals.insert(transaction.tx(), history_index);
+            debug_assert!(previous.is_none());
         }
         self.transactions.push(transaction);
     }
@@ -176,6 +197,7 @@ impl ClientState {
 #[derive(Debug, Default)]
 pub struct PaymentEngine {
     clients: HashMap<u16, ClientState>,
+    financial_transaction_ids: HashSet<u32>,
 }
 
 impl PaymentEngine {
@@ -192,10 +214,41 @@ impl PaymentEngine {
     /// fixed-point range. The affected account remains unchanged. Dispute,
     /// resolve, and chargeback events with no earlier accepted same-client
     /// deposit for the referenced transaction ID are marked rejected. A repeated
-    /// dispute for an already disputed transaction is also rejected.
+    /// dispute for an already disputed transaction is also rejected. Deposit and
+    /// withdrawal IDs are global across all clients in this engine. Their first
+    /// syntactically valid occurrence reserves the ID even when later rejected
+    /// for insufficient funds or account lock, or when processing returns an
+    /// arithmetic error. Repeated financial IDs are retained as duplicates and
+    /// do not change balances.
     /// Once an account is locked by a chargeback, all later transactions are
     /// retained with an account-locked rejection.
     pub fn process(&mut self, transaction: Transaction) -> Result<(), EngineError> {
+        let financial_id_status =
+            FinancialIdStatus::classify(&transaction, &mut self.financial_transaction_ids);
+        self.process_checked(transaction, financial_id_status)
+    }
+
+    /// Processes a transaction whose global financial ID was checked by the
+    /// single-threaded parallel dispatcher. This deliberately leaves the
+    /// shard-local ID set empty; do not mix this method with [`Self::process`]
+    /// on the same engine.
+    pub(crate) fn process_globally_validated(
+        &mut self,
+        transaction: Transaction,
+        financial_id_status: FinancialIdStatus,
+    ) -> Result<(), EngineError> {
+        debug_assert!(self.financial_transaction_ids.is_empty());
+        debug_assert!(
+            financial_id_status == FinancialIdStatus::Unique || transaction.is_financial()
+        );
+        self.process_checked(transaction, financial_id_status)
+    }
+
+    fn process_checked(
+        &mut self,
+        transaction: Transaction,
+        financial_id_status: FinancialIdStatus,
+    ) -> Result<(), EngineError> {
         if transaction.status() != TransactionStatus::Pending {
             return Err(EngineError {
                 client: transaction.client(),
@@ -206,6 +259,10 @@ impl PaymentEngine {
         let client_id = transaction.client();
         let client = self.clients.entry(client_id).or_default();
 
+        if financial_id_status == FinancialIdStatus::Duplicate {
+            client.reject(transaction, TransactionRejection::DuplicateTransactionId);
+            return Ok(());
+        }
         if client
             .account
             .as_ref()
@@ -346,7 +403,7 @@ impl PaymentEngine {
 }
 
 /// Returns the client's account, creating a zero-balance one on first
-/// financial reference.
+/// non-duplicate financial reference.
 ///
 /// Dispute handling only reaches this function after finding an original
 /// transaction, which can only exist once the account was already created.
@@ -846,7 +903,7 @@ chargeback,2,2,
     }
 
     #[test]
-    fn duplicate_transaction_ids_keep_the_first_original_for_disputes() {
+    fn duplicate_deposit_is_rejected_and_first_original_remains_disputable() {
         let input = "\
 type,client,tx,amount
 deposit,1,1,2.0
@@ -856,13 +913,26 @@ dispute,1,1,
         let engine = process(input);
         let account = engine.account(1).unwrap();
 
-        assert_eq!(account.available(), "3.0".parse().unwrap());
+        assert_eq!(account.available(), Amount::ZERO);
         assert_eq!(account.held(), "2.0".parse().unwrap());
-        assert_eq!(account.total().unwrap(), "5.0".parse().unwrap());
+        assert_eq!(account.total().unwrap(), "2.0".parse().unwrap());
+        assert_eq!(
+            engine
+                .transactions_for(1)
+                .unwrap()
+                .iter()
+                .map(Transaction::status)
+                .collect::<Vec<_>>(),
+            vec![
+                TransactionStatus::Accepted,
+                TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId),
+                TransactionStatus::Accepted,
+            ]
+        );
     }
 
     #[test]
-    fn duplicate_withdrawal_id_does_not_hide_a_later_deposit() {
+    fn duplicate_deposit_cannot_reuse_an_accepted_withdrawal_id() {
         let input = "\
 type,client,tx,amount
 deposit,1,1,100.0
@@ -874,7 +944,187 @@ dispute,1,2
         let account = engine.account(1).unwrap();
 
         assert_eq!(account.available(), "90.0".parse().unwrap());
-        assert_eq!(account.held(), "20.0".parse().unwrap());
-        assert_eq!(account.total().unwrap(), "110.0".parse().unwrap());
+        assert_eq!(account.held(), Amount::ZERO);
+        assert_eq!(account.total().unwrap(), "90.0".parse().unwrap());
+        assert_eq!(
+            engine
+                .transactions_for(1)
+                .unwrap()
+                .iter()
+                .map(Transaction::status)
+                .collect::<Vec<_>>(),
+            vec![
+                TransactionStatus::Accepted,
+                TransactionStatus::Accepted,
+                TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId),
+                TransactionStatus::Rejected(TransactionRejection::NoDisputableOriginal),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_financial_transaction_ids_are_global_across_clients() {
+        let input = "\
+type,client,tx,amount
+deposit,1,1,5.0
+deposit,2,1,7.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.account(1).unwrap().available(),
+            "5.0".parse().unwrap()
+        );
+        assert!(engine.account(2).is_none());
+        assert_eq!(
+            engine.transactions_for(2).unwrap()[0].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
+    }
+
+    #[test]
+    fn failed_withdrawal_transaction_id_cannot_be_retried_as_a_deposit() {
+        let input = "\
+type,client,tx,amount
+withdrawal,1,1,5.0
+deposit,1,1,5.0
+";
+        let engine = process(input);
+        let account = engine.account(1).unwrap();
+
+        assert_eq!(account.available(), Amount::ZERO);
+        assert_eq!(
+            engine
+                .transactions_for(1)
+                .unwrap()
+                .iter()
+                .map(Transaction::status)
+                .collect::<Vec<_>>(),
+            vec![
+                TransactionStatus::Rejected(TransactionRejection::InsufficientFunds),
+                TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId),
+            ]
+        );
+    }
+
+    #[test]
+    fn lifecycle_reference_does_not_reserve_a_financial_transaction_id() {
+        let input = "\
+type,client,tx,amount
+dispute,1,5,
+deposit,2,5,7.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.transactions_for(1).unwrap()[0].status(),
+            TransactionStatus::Rejected(TransactionRejection::NoDisputableOriginal)
+        );
+        assert_eq!(
+            engine.transactions_for(2).unwrap()[0].status(),
+            TransactionStatus::Accepted
+        );
+        assert_eq!(
+            engine.account(2).unwrap().available(),
+            "7.0".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn duplicate_rejection_takes_precedence_over_insufficient_funds() {
+        let input = "\
+type,client,tx,amount
+deposit,2,2,1.0
+deposit,1,9,5.0
+withdrawal,2,9,2.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.transactions_for(2).unwrap()[1].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
+        assert_eq!(
+            engine.account(2).unwrap().available(),
+            "1.0".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn duplicate_rejection_takes_precedence_after_account_lock() {
+        let input = "\
+type,client,tx,amount
+deposit,1,1,5.0
+dispute,1,1
+chargeback,1,1
+deposit,1,1,5.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.transactions_for(1).unwrap()[3].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
+    }
+
+    #[test]
+    fn overflowing_financial_transaction_still_reserves_its_id() {
+        let maximum: Amount = "17014118346046923173168730371588410.5727".parse().unwrap();
+        let mut engine = PaymentEngine::new();
+        engine
+            .process(transaction(
+                "deposit,1,1,17014118346046923173168730371588410.5727",
+            ))
+            .unwrap();
+
+        assert!(engine.process(transaction("deposit,1,2,0.0001")).is_err());
+        engine.process(transaction("withdrawal,1,2,0")).unwrap();
+
+        assert_eq!(engine.account(1).unwrap().available(), maximum);
+        assert_eq!(
+            engine.transactions_for(1).unwrap()[1].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
+    }
+
+    #[test]
+    fn locked_financial_transaction_still_reserves_its_id_globally() {
+        let input = "\
+type,client,tx,amount
+deposit,1,1,5.0
+dispute,1,1
+chargeback,1,1
+deposit,1,2,1.0
+deposit,2,2,7.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.transactions_for(1).unwrap()[3].status(),
+            TransactionStatus::Rejected(TransactionRejection::AccountLocked)
+        );
+        assert_eq!(
+            engine.transactions_for(2).unwrap()[0].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
+        assert!(engine.account(2).is_none());
+    }
+
+    #[test]
+    fn cross_client_duplicate_rejection_takes_precedence_after_account_lock() {
+        let input = "\
+type,client,tx,amount
+deposit,1,1,5.0
+deposit,2,2,5.0
+dispute,2,2
+chargeback,2,2
+deposit,2,1,7.0
+";
+        let engine = process(input);
+
+        assert_eq!(
+            engine.transactions_for(2).unwrap()[3].status(),
+            TransactionStatus::Rejected(TransactionRejection::DuplicateTransactionId)
+        );
     }
 }

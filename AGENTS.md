@@ -20,6 +20,8 @@
 - Keep the sequential implementation available, correct, tested, and documented
   as the reference path.
 - Preserve strict per-client transaction order in every processing path.
+- Reject duplicate deposit/withdrawal transaction IDs globally before sharding;
+  retain the duplicate event without applying its financial effect.
 - `PaymentEngine` is the only allowed kind of long-lived mutable application
   state. A parallel worker may exclusively own one shard.
 - Do not share engine shards through `Arc<Mutex<_>>`.

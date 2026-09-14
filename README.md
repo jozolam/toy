@@ -60,7 +60,7 @@ withdrawal,2,5,3.0
 | --- | --- |
 | `type` | `deposit`, `withdrawal`, `dispute`, `resolve`, or `chargeback` |
 | `client` | Unsigned 16-bit integer |
-| `tx` | Unsigned 32-bit integer |
+| `tx` | Unsigned 32-bit integer; repeated deposit/withdrawal IDs are rejected globally |
 | `amount` | Non-negative decimal with at most four fractional digits for deposits and withdrawals |
 
 Dispute, resolve, and chargeback records do not carry an amount. They may use
@@ -93,6 +93,18 @@ Each client has one asset account.
 An insufficient withdrawal is rejected without changing any balance. A
 missing, cross-client, withdrawal, or otherwise ineligible dispute reference is
 also rejected without changing balances.
+
+The first syntactically valid deposit or withdrawal reserves its transaction ID
+globally, even when that financial event is rejected for insufficient funds or
+a locked account. Any later deposit or withdrawal with the same ID is retained
+as `Rejected(DuplicateTransactionId)` and cannot apply funds again. Lifecycle
+rows intentionally reuse the original transaction ID as a reference and are
+not considered duplicate financial transactions.
+
+If a client is referenced only by a duplicate financial row, its rejected
+history is retained internally but no zero-balance account row is emitted.
+Account output begins with that client's first non-duplicate financial
+reference.
 
 Every syntactically valid event is retained in the client's chronological
 history with an accepted or rejected status. Once a chargeback locks an
@@ -204,6 +216,12 @@ The B-tree keeps unordered transaction IDs at logarithmic worst-case lookup and
 insertion. It stores only a history position; the amount and dispute state
 remain in the retained transaction.
 
+Standalone `PaymentEngine` use maintains a randomly seeded global
+`HashSet<u32>` of financial transaction IDs. The parallel dispatcher maintains
+the equivalent set before client sharding, so duplicates are detected even when
+the repeated ID belongs to another client and would otherwise reach a different
+worker.
+
 ### Parallel processing
 
 The CLI uses `process_csv`, a fixed two-worker one-shot parallel path.
@@ -215,6 +233,7 @@ worker:
 
 ```text
 streaming parser
+  -> global deposit/withdrawal ID check
   -> worker = client_id % worker_count
   -> batches of up to 128 transactions
   -> bounded FIFO channel per worker
@@ -243,6 +262,7 @@ The crate:
 - uses no global mutable state;
 - does not share engine state through `Arc<Mutex<_>>`;
 - validates worker counts before allocation or thread creation;
+- rejects globally duplicated financial transaction IDs before applying funds;
 - bounds and escapes invalid-header diagnostics;
 - rejects replay of an already processed transaction;
 - treats diagnostic writes to standard error as best effort.
@@ -253,15 +273,24 @@ Representative release results on the development machine:
 
 | Workload | Typical result |
 | --- | ---: |
-| 250,000-row sequential end to end | 48-52 ms |
-| 250,000-row two-worker end to end | 38-42 ms |
+| 250,000-row sequential end to end | 64-79 ms |
+| 250,000-row two-worker end to end | 49-56 ms |
 | Parse 500,000 rows | 54-66 ms |
-| Process 300,000 dispute lifecycle events | 39-46 ms |
+| Process 300,000 dispute lifecycle events | 52-58 ms |
 | Format 50,000 accounts | 12-20 ms |
 
 Absolute timings depend on CPU frequency, temperature, affinity, and host load.
 The two-worker path is the measured default for the target workload. On a
 single CPU, callers may prefer `process_csv_sequential`.
+
+Global duplicate detection adds one randomly seeded `HashSet<u32>` insertion
+for each deposit or withdrawal on the serial input path. In back-to-back
+comparisons with the previous permissive implementation, 250,000-row workloads
+were roughly 20-50% slower and 2,000,000-row workloads were roughly 50-85%
+slower as the distinct-ID set outgrew CPU caches. One million unique financial
+IDs added about 15 MiB peak memory. This is an intentional correctness and
+idempotency cost: the cheaper non-randomized hasher experiment recovered only a
+small portion while weakening collision resistance for untrusted IDs.
 
 Relevant optimizations include:
 
@@ -270,6 +299,7 @@ Relevant optimizations include:
 - reusable CSV records and direct field parsing;
 - compact 32-byte retained transactions;
 - history-position dispute indexes;
+- global financial transaction idempotency checks;
 - allocation-free amount formatting;
 - compact, unpadded CSV output;
 - batched bounded worker channels.
@@ -282,9 +312,9 @@ the production summary:
 
 | Metric | Coverage |
 | --- | ---: |
-| Lines | 99.08% |
-| Functions | 98.92% |
-| Regions | 97.86% |
+| Lines | 99.16% |
+| Functions | 98.99% |
+| Regions | 98.04% |
 
 The remaining uncovered source paths are operating-system thread-spawn cleanup,
 a metadata-inspection race after a file has opened, and the
@@ -317,11 +347,12 @@ The latest local artifacts are ignored by Git and stored at:
 - `target/coverage/lcov.info`
 - `target/coverage/html/html/index.html`
 
-### Samply profile
+### Samply profile baseline
 
-The final CPU profile used Samply 0.13.1, restricted to three CPUs to cover the
-parser plus two-worker topology. The profiled workload contained 2,000,000
-transactions:
+The available symbolicated CPU profile used Samply 0.13.1 and was captured
+before global duplicate-ID enforcement. It is retained as the parser/worker
+baseline. The capture was restricted to three CPUs to cover the parser plus
+two-worker topology and contained 2,000,000 transactions:
 
 ```text
 sequential: 428.329 ms average, 4,669,312 transactions/second
@@ -345,17 +376,39 @@ Main-thread exclusive samples were concentrated in CSV parsing and validation:
 Across worker threads, `PaymentEngine::process` accounted for 63.8% inclusive
 samples and history retention for 39.4%. Channel receive/wait activity was
 31.9%, while dispatcher batch sending did not appear among the dominant
-functions. This confirms that parsing remains the main serial cost and workers
-primarily spend CPU on engine state and retained history rather than channel
-handoff.
+functions. This confirmed that parsing was the main serial cost and workers
+primarily spent CPU on engine state and retained history rather than channel
+handoff in the pre-idempotency implementation.
+
+Global duplicate protection changes the final hot path by adding one randomly
+seeded `HashSet<u32>` insertion for every deposit or withdrawal on the serial
+input thread. A later duplicate-aware 2,000,000-row benchmark measured:
+
+```text
+sequential: 816.953 ms average, 2,448,122 transactions/second
+parallel (2 workers): 612.762 ms average, 3,263,910 transactions/second
+parallel speedup: 1.33x
+```
+
+The global ID registry is therefore a deliberate new serial and memory cost.
+These later timings describe current throughput but are not a direct comparison
+with the older profile run because build and host conditions differed.
+The pre-idempotency sample percentages should not be interpreted as a complete
+attribution of the current implementation.
 
 The symbolicated profile and its required sidecar are ignored by Git and stored
 at:
 
-- `target/profiling/e2e-final-merged.json.gz`
-- `target/profiling/e2e-final-merged.json.syms.json`
+- `target/profiling/e2e-pre-idempotency.json.gz`
+- `target/profiling/e2e-pre-idempotency.json.syms.json`
 
-Open the profile with:
+Open the retained baseline profile with:
+
+```bash
+samply load target/profiling/e2e-pre-idempotency.json.gz
+```
+
+To capture and open a replacement profile for the current implementation:
 
 ```bash
 CARGO_PROFILE_BENCH_DEBUG=1 cargo bench --bench e2e --no-run
@@ -364,15 +417,15 @@ taskset -c 0-2 env \
   PAYMENT_BENCH_TRANSACTIONS=2000000 \
   PAYMENT_BENCH_WORKERS=2 \
   samply record --save-only --reuse-threads --unstable-presymbolicate \
-  --output target/profiling/e2e-final-merged.json.gz \
+  --output target/profiling/e2e-duplicate-aware.json.gz \
   target/release/deps/e2e-<hash>
-samply load target/profiling/e2e-final-merged.json.gz
+samply load target/profiling/e2e-duplicate-aware.json.gz
 ```
 
-Full history retention makes memory usage O(number of valid input rows).
-Measured release usage is roughly 56-61 MiB per million rows depending on the
-transaction mix. Extremely large records are not application-capped before the
-CSV reader allocates them.
+Full history retention and the global financial ID set make memory usage
+O(number of valid input rows plus unique deposit/withdrawal IDs). A release run
+with one million unique financial IDs used about 74 MiB peak RSS. Extremely
+large records are not application-capped before the CSV reader allocates them.
 
 ## Tests
 
@@ -386,9 +439,9 @@ cargo test --all-features
 
 The suite contains:
 
-- 62 library unit tests;
-- 22 end-to-end CLI tests;
-- 3 deterministic differential tests comparing sequential, parallel, and an
+- 70 library unit tests;
+- 24 end-to-end CLI tests;
+- 5 deterministic differential tests comparing sequential, parallel, and an
   independent reference model.
 
 Run benchmarks with:

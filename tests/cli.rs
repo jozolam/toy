@@ -332,6 +332,55 @@ chargeback,1,2
 }
 
 #[test]
+fn command_rejects_duplicate_financial_ids_across_clients() {
+    let directory = TestDirectory::new().unwrap();
+    let input_path = directory.path().join("transactions.csv");
+    fs::write(
+        &input_path,
+        "\
+type,client,tx,amount
+deposit,1,1,5.0
+deposit,2,2,2.0
+deposit,2,1,10.0
+",
+    )
+    .unwrap();
+
+    let result = binary_command().arg(input_path).output().unwrap();
+
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "client,available,held,total,locked\n1,5.0,0.0,5.0,false\n2,2.0,0.0,2.0,false\n"
+    );
+}
+
+#[test]
+fn command_does_not_emit_an_account_for_a_duplicate_only_client() {
+    let directory = TestDirectory::new().unwrap();
+    let input_path = directory.path().join("transactions.csv");
+    fs::write(
+        &input_path,
+        "\
+type,client,tx,amount
+deposit,1,1,5.0
+deposit,2,1,10.0
+",
+    )
+    .unwrap();
+
+    let result = binary_command().arg(input_path).output().unwrap();
+
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "client,available,held,total,locked\n1,5.0,0.0,5.0,false\n"
+    );
+}
+
+#[test]
 fn command_reports_a_negative_total_after_chargeback_of_spent_funds() {
     let directory = TestDirectory::new().unwrap();
     let input_path = directory.path().join("transactions.csv");
